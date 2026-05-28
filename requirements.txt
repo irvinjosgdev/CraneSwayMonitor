@@ -1,0 +1,7 @@
+ultralytics==8.2.48
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+PyYAML==6.0.1
+scipy==1.13.1
+matplotlib==3.9.1
+pytest==8.2.2
