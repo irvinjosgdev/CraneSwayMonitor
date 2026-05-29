@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 outputs/
 data/raw/
+runs/
+datasets/
+*.zip
+config/homography.npz

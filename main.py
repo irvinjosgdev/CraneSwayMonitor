@@ -47,15 +47,15 @@ _PANEL_ALPHA= 0.45          # Opacidad del panel de fondo del HUD
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="CraneSwayMonitor MVP")
-    p.add_argument("--video",       type=Path, required=True,
-                   help="Ruta al archivo de video de entrada.")
+    p.add_argument("--video",       type=str, required=True,
+                   help="Ruta al archivo de video de entrada o índice de webcam (0, 1).")
     p.add_argument("--camera-yaml", type=Path, default=Path("config/camera_params.yaml"),
                    help="Parámetros intrínsecos de cámara (Fase 1).")
     p.add_argument("--rois-yaml",   type=Path, default=Path("config/rois.yaml"),
                    help="Definición de ROIs (Fase 1).")
-    p.add_argument("--model",       type=Path, default=Path("models/yolov8n.pt"),
+    p.add_argument("--model",       type=Path, default=Path("runs/detect/models/crane_yolo_mvp_v2-2/weights/best.pt"),
                    help="Weights YOLOv8.")
-    p.add_argument("--device",      type=str,  default="cuda:0",
+    p.add_argument("--device",      type=str,  default="cpu",
                    help="'cuda:0' | 'cpu' | 'mps'.")
     p.add_argument("--conf",        type=float, default=0.35,
                    help="Umbral de confianza YOLO.")
@@ -86,23 +86,6 @@ def _draw_hud(
     alert: AlertResult,
     fps: float,
 ) -> np.ndarray:
-    """
-    Dibuja el panel de telemetría semitransparente sobre el frame.
-
-    Layout:
-        ┌─────────────────────────────┐
-        │ [LEVEL]  θ  ω  T  L   FPS  │
-        └─────────────────────────────┘
-
-    Args:
-        frame: Frame BGR anotado con tracker (se modifica in-place vía overlay).
-        state: PendulumState de la Fase 3.
-        alert: AlertResult de la Fase 4.
-        fps:   FPS procesados en tiempo real.
-
-    Returns:
-        Frame con HUD superpuesto.
-    """
     h, w = frame.shape[:2]
     color = alert.color_bgr
 
@@ -132,12 +115,6 @@ def _draw_hud(
     # --- Borde lateral de color según nivel ---
     bar_w = 6
     cv2.rectangle(frame, (0, 0), (bar_w, h), color, -1)
-
-    # --- Cable del péndulo (jib → payload en píxeles) ---
-    # Convertimos metros -> píxeles usando H_inv si está disponible; aquí
-    # se dibuja directamente desde las posiciones en píxeles del tracker,
-    # que se pasan opcionales. (Ver _draw_cable para extensión futura.)
-
     return frame
 
 
@@ -170,9 +147,6 @@ def run(args: argparse.Namespace) -> None:
     cam_params: CameraParams = load_camera_params(args.camera_yaml)
     rois = load_rois(args.rois_yaml)
 
-    # Homografía: se requiere un HomographyResult previo guardado, o se
-    # reconstruye aquí desde el YAML de puntos de control (flujo completo).
-    # Para el MVP se asume que config/homography.npz ya existe (guardado en Fase 1).
     hom_path = Path("config/homography.npz")
     if hom_path.exists():
         data = np.load(hom_path)
@@ -185,10 +159,7 @@ def run(args: argparse.Namespace) -> None:
         )
         print(f"[main] Homografía cargada desde {hom_path}")
     else:
-        raise FileNotFoundError(
-            f"No se encontró {hom_path}. "
-            "Ejecuta primero el script de calibración de Fase 1 para generarlo."
-        )
+        raise FileNotFoundError(f"No se encontró {hom_path}. Ejecuta la calibración.")
 
     # ------------------------------------------------------------------
     # 2. Inicializar módulos (Fases 2, 3, 4)
@@ -216,57 +187,51 @@ def run(args: argparse.Namespace) -> None:
     )
 
     # ------------------------------------------------------------------
-    # 3. Abrir fuente de video
+    # 3. Abrir fuente de video (Corregido sin CAP_DSHOW para Windows)
     # ------------------------------------------------------------------
-    cap = cv2.VideoCapture(str(args.video))
+    video_str = str(args.video)
+    if video_str.isdigit():
+        cap = cv2.VideoCapture(int(video_str))
+    else:
+        cap = cv2.VideoCapture(video_str)
+
     if not cap.isOpened():
-        raise RuntimeError(f"No se pudo abrir el video: {args.video}")
+        raise RuntimeError(f"No se pudo abrir la fuente de video: {args.video}")
 
     fps_src   = cap.get(cv2.CAP_PROP_FPS) or 25.0
     width     = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height    = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    print(f"[main] Video: {args.video.name}  {width}×{height} @ {fps_src:.1f} fps")
+    print(f"[main] Video: {args.video}  {width}×{height} @ {fps_src:.1f} fps")
 
-    # Writer de salida (opcional)
     writer: cv2.VideoWriter | None = None
     if args.output:
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(args.output), fourcc, fps_src, (width, height))
-        print(f"[main] Guardando salida en: {args.output}")
 
     # ------------------------------------------------------------------
-    # 4. Bucle principal
+    # 4. Bucle principal puro (Detección YOLO)
     # ------------------------------------------------------------------
     prev_time: float = time.perf_counter()
     frame_idx: int   = 0
 
     print("[main] Iniciando bucle de procesamiento. Presiona 'q' para salir.")
-
     while True:
         ok, raw_frame = cap.read()
         if not ok:
-            print("[main] Fin del video o error de lectura.")
             break
 
-        # --- dt real (seg) ---
-        now      = time.perf_counter()
-        dt       = max(now - prev_time, 1e-4)   # Clamp mínimo anti-div-cero
-        prev_time = now
+        dt       = max(time.perf_counter() - prev_time, 1e-4)
+        prev_time = time.perf_counter()
         live_fps = 1.0 / dt
 
         # --- Fase 1: Corrección de distorsión ---
         frame: np.ndarray = undistort_frame(raw_frame, cam_params)
 
-        # --- Fase 2: Tracking ---
+        # --- Fase 2: Tracking real ---
         track_result: TrackingResult = tracker.track(frame)
-
-        # Anotar ROIs y detecciones sobre el frame
         frame = tracker.draw(frame, track_result)
 
-        # --- Fase 3 + 4: Física y alertas (solo si hay ambos objetos) ---
-        state: PendulumState | None  = None
-        alert: AlertResult  | None   = None
-
+        # --- Fase 3 + 4: Péndulo y telemetría ---
         if track_result.jib and track_result.payload:
             try:
                 state = physics.update(
@@ -276,81 +241,46 @@ def run(args: argparse.Namespace) -> None:
                 )
                 alert = alert_sys.evaluate(state)
 
-                # Cable visual
-                frame = _draw_cable(
-                    frame,
-                    track_result.jib.centroid_px,
-                    track_result.payload.centroid_px,
-                    alert,
-                )
-
-                # HUD de telemetría
+                frame = _draw_cable(frame, track_result.jib.centroid_px, track_result.payload.centroid_px, alert)
                 frame = _draw_hud(frame, state, alert, live_fps)
 
-                # Log consola en WARNING/CRITICAL
                 if alert.level != RiskLevel.SAFE:
-                    print(
-                        f"[ALERTA][{alert.label}] frame={frame_idx:05d} "
-                        f"θ={state.angle_deg:+.2f}° ω={state.omega_rad_s:+.3f} rad/s"
-                    )
+                    print(f"[ALERTA][{alert.label}] θ={state.angle_deg:+.2f}°")
 
             except ValueError as e:
-                # Cable demasiado corto o dt inválido — frame transitorio
-                cv2.putText(frame, f"FÍSICA: {e}", (10, height - 15),
+                cv2.putText(frame, f"FISICA: {e}", (10, height - 15),
                             _FONT, 0.45, (0, 140, 255), 1, cv2.LINE_AA)
         else:
-            # Sin detecciones suficientes: mostrar aviso
             _draw_no_detection_banner(frame, track_result)
 
-        # --- Mostrar y/o guardar ---
         if not args.no_display:
             cv2.imshow("CraneSwayMonitor", frame)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord("Q"), 27):
-                print("[main] Salida solicitada por el usuario.")
                 break
             if key == ord("r"):
                 physics.reset()
                 alert_sys.reset()
-                print("[main] Estado reiniciado.")
 
         if writer:
             writer.write(frame)
-
         frame_idx += 1
 
-    # ------------------------------------------------------------------
-    # 5. Limpieza
-    # ------------------------------------------------------------------
     cap.release()
     if writer:
         writer.release()
     cv2.destroyAllWindows()
-    print(f"[main] Procesados {frame_idx} frames. Fin.")
 
-
-# ---------------------------------------------------------------------------
-# Helpers de visualización
-# ---------------------------------------------------------------------------
 
 def _draw_no_detection_banner(frame: np.ndarray, result: TrackingResult) -> None:
-    """Aviso cuando falta jib o payload."""
     missing = []
-    if not result.jib:
-        missing.append("JIB")
-    if not result.payload:
-        missing.append("PAYLOAD")
-
+    if not result.jib: missing.append("JIB")
+    if not result.payload: missing.append("PAYLOAD")
     msg = f"Sin deteccion: {', '.join(missing)}"
     h, w = frame.shape[:2]
     cv2.rectangle(frame, (0, h - 36), (w, h), (30, 30, 30), -1)
-    cv2.putText(frame, msg, (10, h - 12),
-                _FONT, 0.6, (0, 180, 255), 2, cv2.LINE_AA)
+    cv2.putText(frame, msg, (10, h - 12), _FONT, 0.6, (0, 180, 255), 2, cv2.LINE_AA)
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     run(_parse_args())

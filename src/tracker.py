@@ -51,9 +51,8 @@ class CraneTracker:
         result  = tracker.track(frame)
     """
 
-    # Clases COCO que pueden corresponder a grúa/carga — ajustar según modelo fine-tuned
-    # Si el modelo está fine-tuned para 'jib'/'payload', dejar _TARGET_LABELS vacío (usa todas).
-    _TARGET_LABELS: frozenset[str] = frozenset({"crane", "jib", "payload", "hook", "load"})
+    # Ajustado para MVP Custom: Dejar vacío para permitir las clases de tu data.yaml
+    _TARGET_LABELS: Optional[frozenset[str]] = None
 
     def __init__(
         self,
@@ -83,7 +82,7 @@ class CraneTracker:
         self.model.to(device)
 
         # Mapa inverso: nombre_de_clase -> índice (para filtrar por label)
-        self._class_names: dict[int, str] = self.model.names  # {0: 'person', ...}
+        self._class_names: dict[int, str] = self.model.names  # {0: 'jib', 1: 'payload'}
 
         print(
             f"[CraneTracker] Modelo cargado: {Path(model_path).name} | "
@@ -128,38 +127,36 @@ class CraneTracker:
 
     def _parse_results(self, result: Results) -> TrackingResult:
         """
-        Extrae centroides desde el resultado Ultralytics, aplica filtro ROI
-        y resuelve colisiones (queda el de mayor confianza por ROI).
+        Extrae centroides desde el resultado Ultralytics asignando
+        directamente por el ID de clase de tu data.yaml (0=jib, 1=payload).
         """
         tracking_result = TrackingResult()
 
-        if result.boxes is None or result.boxes.id is None:
-            # Sin detecciones o tracker aún no inicializado (primeros frames)
+        if result.boxes is None or len(result.boxes) == 0:
             return tracking_result
 
-        boxes   = result.boxes.xyxy.cpu().numpy()      # (N,4) float32
-        ids     = result.boxes.id.cpu().numpy()         # (N,)  float32
+        boxes   = result.boxes.xyxy.cpu().numpy()       # (N,4) float32
+        # ByteTrack necesita varios frames para confirmar un track y asignar IDs.
+        # Mientras tanto usamos índices sintéticos para no bloquear el pipeline.
+        ids     = (result.boxes.id.cpu().numpy()
+                   if result.boxes.id is not None
+                   else np.arange(len(boxes), dtype=np.float32))
         confs   = result.boxes.conf.cpu().numpy()       # (N,)  float32
         classes = result.boxes.cls.cpu().numpy()        # (N,)  float32
 
         tracking_result.raw_detections = len(boxes)
 
-        # Candidatos por ROI: guardamos el de mayor confianza
-        candidates: dict[str, TrackedObject] = {}
-
         for bbox, track_id, conf, cls_idx in zip(boxes, ids, confs, classes):
-            label = self._class_names.get(int(cls_idx), "unknown")
-
-            # Filtro por label (si el modelo es genérico COCO)
-            if self._TARGET_LABELS and label not in self._TARGET_LABELS:
-                continue
+            # Mapeo directo por índice de clase de Roboflow/YOLOv8
+            idx = int(cls_idx)
+            if idx == 0:
+                matched_roi = "jib"
+            elif idx == 1:
+                matched_roi = "payload"
+            else:
+                continue # Otra clase desconocida
 
             centroid = _bbox_to_centroid(bbox)
-
-            # Determinar a qué ROI pertenece el centroide
-            matched_roi = self._match_roi(centroid)
-            if matched_roi is None:
-                continue                   # Falso positivo fuera de toda ROI
 
             obj = TrackedObject(
                 track_id=int(track_id),
@@ -169,14 +166,19 @@ class CraneTracker:
                 bbox_px=bbox.astype(np.float64),
             )
 
-            # Colisión: queda el de mayor confianza dentro de la misma ROI
-            if matched_roi not in candidates or conf > candidates[matched_roi].confidence:
-                candidates[matched_roi] = obj
+            # Guardar o actualizar si tiene mayor confianza
+            if matched_roi == "jib":
+                if not tracking_result.jib or conf > tracking_result.jib.confidence:
+                    tracking_result.jib = obj
+            elif matched_roi == "payload":
+                if not tracking_result.payload or conf > tracking_result.payload.confidence:
+                    tracking_result.payload = obj
 
-        # Asignar al resultado final
-        tracking_result.jib     = candidates.get("jib")
-        tracking_result.payload = candidates.get("payload")
-        tracking_result.valid_detections = len(candidates)
+        # Contar cuántas piezas críticas del péndulo acoplamos con éxito
+        valid_count = 0
+        if tracking_result.jib: valid_count += 1
+        if tracking_result.payload: valid_count += 1
+        tracking_result.valid_detections = valid_count
 
         return tracking_result
 
@@ -203,14 +205,6 @@ class CraneTracker:
     ) -> np.ndarray:
         """
         Dibuja centroides, IDs y bounding boxes sobre el frame.
-
-        Args:
-            frame:     Frame BGR original (no se modifica).
-            result:    TrackingResult de track().
-            show_bbox: Si True, dibuja también el bounding box.
-
-        Returns:
-            Frame anotado (copia).
         """
         out = frame.copy()
         _COLORS: dict[str, tuple[int, int, int]] = {
@@ -246,15 +240,6 @@ class CraneTracker:
 # ---------------------------------------------------------------------------
 
 def _bbox_to_centroid(bbox: np.ndarray) -> np.ndarray:
-    """
-    Calcula el centroide (x, y) desde una bbox (x1, y1, x2, y2).
-
-    Args:
-        bbox: Array (4,) con coordenadas xyxy.
-
-    Returns:
-        Centroide shape (2,) dtype float64.
-    """
     return np.array(
         [(bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0],
         dtype=np.float64,
@@ -271,15 +256,6 @@ def build_tracker(
     device: str = "cuda:0",
     conf_threshold: float = 0.35,
 ) -> CraneTracker:
-    """
-    Construye un CraneTracker listo para usar cargando las ROIs desde YAML.
-
-    Args:
-        model_path:    Ruta a weights YOLOv8.
-        rois_yaml:     Path a config/rois.yaml (generado en Fase 1).
-        device:        Device de inferencia.
-        conf_threshold: Umbral de confianza.
-    """
     rois = load_rois(rois_yaml)
     return CraneTracker(
         model_path=model_path,
