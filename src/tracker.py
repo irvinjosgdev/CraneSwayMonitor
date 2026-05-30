@@ -10,8 +10,14 @@ from pathlib import Path
 from typing import Optional
 
 import cv2
+import torch
 from ultralytics import YOLO
 from ultralytics.engine.results import Results
+from ultralytics.nn.tasks import DetectionModel
+
+# PyTorch 2.6 cambió weights_only=True por defecto; registrar el global de
+# Ultralytics para que torch.load pueda deserializar los pesos del modelo.
+torch.serialization.add_safe_globals([DetectionModel])
 
 from calibration import ROI, point_in_roi, load_rois
 
